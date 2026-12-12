@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>6DOF Gorilla Sandbox VR</title>
+  <script src="https://aframe.io"></script>
+</head>
+<body>
+
+<script>
+  // 1. PROCEDURAL TEXTURES
+  function createTexture(type) {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256;
+    canvas.height = 256;
+    const ctx = canvas.getContext('2d');
+
+    if (type === 'grass') {
+      ctx.fillStyle = '#3a7d44';
+      ctx.fillRect(0, 0, 256, 256);
+      for (let i = 0; i < 4000; i++) {
+        ctx.fillStyle = Math.random() > 0.5 ? '#2d6335' : '#4a9655';
+        ctx.fillRect(Math.random() * 256, Math.random() * 256, 4, 4);
+      }
+    } else if (type === 'wood') {
+      ctx.fillStyle = '#8b5a2b';
+      ctx.fillRect(0, 0, 256, 256);
+      ctx.fillStyle = '#6e451e';
+      for (let i = 0; i < 40; i++) {
+        ctx.fillRect(0, Math.random() * 256, 256, Math.random() * 6 + 2);
+      }
+    } else if (type === 'grid') {
+      ctx.fillStyle = '#444444';
+      ctx.fillRect(0, 0, 256, 256);
+      ctx.strokeStyle = '#666666';
+      ctx.lineWidth = 4;
+      ctx.strokeRect(0, 0, 256, 256);
+    }
+    return canvas.toDataURL();
+  }
+
+  // 2. GORILLA TAG LOCOMOTION
+  AFRAME.registerComponent('gorilla-rig', {
+    init: function () {
+      this.velocity = new THREE.Vector3();
+      this.gravity = -18.0;
+      this.leftHand = document.querySelector('#left-hand');
+      this.rightHand = document.querySelector('#right-hand');
+      this.head = document.querySelector('#head');
+      this.prevLeftPos = new THREE.Vector3();
+      this.prevRightPos = new THREE.Vector3();
+      this.worldLeftPos = new THREE.Vector3();
+      this.worldRightPos = new THREE.Vector3();
+      this.raycaster = new THREE.Raycaster();
+      this.downVec = new THREE.Vector3(0, -1, 0);
+    },
+
+    tick: function (time, delta) {
+      let dt = Math.min(delta / 1000, 0.05);
+      if (dt <= 0) return;
+
+      this.leftHand.object3D.getWorldPosition(this.worldLeftPos);
+      this.rightHand.object3D.getWorldPosition(this.worldRightPos);
+
+      const collidables = [];
+      document.querySelectorAll('.climbable').forEach(el => {
+        if (el.object3D) collidables.push(el.object3D);
+      });
+
+      let pushed = false;
+      [
+        { hand: this.worldLeftPos, prev: this.prevLeftPos },
+        { hand: this.worldRightPos, prev: this.prevRightPos }
+      ].forEach(h => {
+        if (h.prev.lengthSq() > 0) {
+          this.raycaster.set(new THREE.Vector3(h.hand.x, h.hand.y + 0.15, h.hand.z), this.downVec);
+          const hits = this.raycaster.intersectObjects(collidables, true);
+
+          if (hits.length > 0 && hits[0].distance <= 0.25) {
+            const handDelta = new THREE.Vector3().subVectors(h.hand, h.prev);
+            this.velocity.copy(handDelta).multiplyScalar(-1.15 / dt);
+            pushed = true;
+          }
+        }
+        h.prev.copy(h.hand);
+      });
+
+      if (!pushed) this.velocity.y += this.gravity * dt;
+      this.el.object3D.position.addScaledVector(this.velocity, dt);
+
+      const headWorld = new THREE.Vector3();
+      this.head.object3D.getWorldPosition(headWorld);
+      this.raycaster.set(headWorld, this.downVec);
+      const groundHits = this.raycaster.intersectObjects(collidables, true);
+
+      if (groundHits.length > 0) {
+        const floorY = groundHits[0].point.y;
+        if (this.el.object3D.position.y <= floorY && this.velocity.y <= 0) {
+          this.el.object3D.position.y = floorY;
+          this.velocity.y = 0;
+          this.velocity.x *= 0.85;
+          this.velocity.z *= 0.85;
+        }
+      }
+
+      this.el.object3D.position.x = THREE.MathUtils.clamp(this.el.object3D.position.x, -38, 38);
+      this.el.object3D.position.z = THREE.MathUtils.clamp(this.el.object3D.position.z, -38, 38);
+    }
+  });
+  // 3. STRETCHY ARMS
+  AFRAME.registerComponent('stretchy-arm', {
+    schema: { side: { type: 'string', default: 'left' } },
+    init: function () {
+      this.head = document.querySelector('#head');
+      this.hand = document.querySelector(this.data.side === 'left' ? '#left-hand' : '#right-hand');
+      this.shoulderPos = new THREE.Vector3();
+      this.handPos = new THREE.Vector3();
+      this.midPoint = new THREE.Vector3();
+    },
+    tick: function () {
+      if (!this.head || !this.hand) return;
+
+      const offset = new THREE.Vector3(this.data.side === 'left' ? -0.22 : 0.22, -0.25, 0);
+      offset.applyQuaternion(this.head.object3D.quaternion);
+      this.head.object3D.getWorldPosition(this.shoulderPos);
+      this.shoulderPos.add(offset);
+
+      this.hand.object3D.getWorldPosition(this.handPos);
+
+      const distance = this.shoulderPos.distanceTo(this.handPos);
+      this.midPoint.addVectors(this.shoulderPos, this.handPos).multiplyScalar(0.5);
+
+      this.el.object3D.position.copy(this.midPoint);
+      this.el.object3D.lookAt(this.handPos);
+      this.el.object3D.rotateX(Math.PI / 2);
+      this.el.object3D.scale.set(1, distance, 1);
+    }
+  });
+
+  // 4. WEAPONS, GRABBING & NPCs
+  AFRAME.registerComponent('grabbable-gun', {
+    schema: { type: { type: 'string', default: 'pistol' } },
+    init: function () {
+      this.grabbedBy = null;
+      this.scene = document.querySelector('a-scene');
+
+      ['#left-hand', '#right-hand'].forEach(id => {
+        const hand = document.querySelector(id);
+        hand.addEventListener('triggerdown', () => {
+          if (this.grabbedBy === hand) {
+            this.shoot();
+          } else if (!this.grabbedBy) {
+            const handPos = new THREE.Vector3();
+            const gunPos = new THREE.Vector3();
+            hand.object3D.getWorldPosition(handPos);
+            this.el.object3D.getWorldPosition(gunPos);
+            if (handPos.distanceTo(gunPos) < 0.35) {
+              this.grabbedBy = hand;
+            }
+          }
+        });
+
+        hand.addEventListener('gripdown', () => {
+          if (this.grabbedBy === hand) this.grabbedBy = null;
+        });
+      });
+    },
+    tick: function () {
+      if (this.grabbedBy) {
+        const pos = new THREE.Vector3();
+        const quat = new THREE.Quaternion();
+        this.grabbedBy.object3D.getWorldPosition(pos);
+        this.grabbedBy.object3D.getWorldQuaternion(quat);
+        this.el.object3D.position.copy(pos);
+        this.el.object3D.quaternion.copy(quat);
+      }
+    },
+    shoot: function () {
+      const count = this.data.type === 'shotgun' ? 5 : 1;
+      for (let i = 0; i < count; i++) {
+        const bullet = document.createElement('a-sphere');
+        bullet.setAttribute('radius', '0.04');
+        bullet.setAttribute('color', '#ffcc00');
+
+        const startPos = new THREE.Vector3();
+        const dir = new THREE.Vector3(0, 0, -1);
+        this.el.object3D.getWorldPosition(startPos);
+        dir.applyQuaternion(this.el.object3D.quaternion);
+
+        if (this.data.type === 'shotgun') {
+          dir.x += (Math.random() - 0.5) * 0.2;
+          dir.y += (Math.random() - 0.5) * 0.2;
+          dir.normalize();
+        }
+
+        bullet.object3D.position.copy(startPos).addScaledVector(dir, 0.3);
+        bullet.setAttribute('bullet-mover', { vx: dir.x * 35, vy: dir.y * 35, vz: dir.z * 35 });
+        this.scene.appendChild(bullet);
+      }
+    }
+  });
+
+  AFRAME.registerComponent('bullet-mover', {
+    schema: { vx: { type: 'number' }, vy: { type: 'number' }, vz: { type: 'number' } },
+    init: function () { this.life = 0; },
+    tick: function (t, delta) {
+      const dt = delta / 1000;
+      this.life += dt;
+      if (this.life > 2) { this.el.remove(); return; }
+
+      this.el.object3D.position.x += this.data.vx * dt;
+      this.el.object3D.position.y += this.data.vy * dt;
+      this.el.object3D.position.z += this.data.vz * dt;
+
+      document.querySelectorAll('.npc').forEach(npc => {
+        const npcPos = new THREE.Vector3();
+        npc.object3D.getWorldPosition(npcPos);
+        npcPos.y += 0.8;
+        if (this.el.object3D.position.distanceTo(npcPos) < 0.7) {
+          npc.setAttribute('color', '#ff2222');
+          npc.object3D.position.y += 0.5;
+          setTimeout(() => { if (npc.parentNode) npc.remove(); }, 300);
+          this.el.remove();
+        }
+      });
+    }
+  });
+  AFRAME.registerComponent('wandering-npc', {
+    init: function () {
+      this.dir = new THREE.Vector3(Math.random() - 0.5, 0, Math.random() - 0.5).normalize();
+      this.timer = 0;
+    },
+    tick: function (t, delta) {
+      const dt = delta / 1000;
+      this.timer += dt;
+      if (this.timer > 3) {
+        this.dir.set(Math.random() - 0.5, 0, Math.random() - 0.5).normalize();
+        this.timer = 0;
+      }
+      this.el.object3D.position.addScaledVector(this.dir, 2.0 * dt);
+      this.el.object3D.position.x = THREE.MathUtils.clamp(this.el.object3D.position.x, -35, 35);
+      this.el.object3D.position.z = THREE.MathUtils.clamp(this.el.object3D.position.z, -35, 35);
+    }
+  });
+
+  // 5. MAP GENERATOR & MENU SPAWNER
+  window.spawnItem = function (itemType) {
+    const scene = document.querySelector('a-scene');
+    const head = document.querySelector('#head');
+    const spawnPos = new THREE.Vector3(0, 0, -1.5);
+    spawnPos.applyMatrix4(head.object3D.matrixWorld);
+
+    if (itemType === 'npc') {
+      const npc = document.createElement('a-cylinder');
+      npc.setAttribute('class', 'npc');
+      npc.setAttribute('radius', '0.35');
+      npc.setAttribute('height', '1.6');
+      npc.setAttribute('color', '#4287f5');
+      npc.setAttribute('position', `${spawnPos.x} 0.8 ${spawnPos.z}`);
+      npc.setAttribute('wandering-npc', '');
+      scene.appendChild(npc);
+    } else {
+      const gun = document.createElement('a-box');
+      gun.setAttribute('grabbable-gun', `type: ${itemType}`);
+      gun.setAttribute('position', `${spawnPos.x} ${Math.max(spawnPos.y, 1)} ${spawnPos.z}`);
+      if (itemType === 'pistol') {
+        gun.setAttribute('width', '0.08'); gun.setAttribute('height', '0.15'); gun.setAttribute('depth', '0.28');
+        gun.setAttribute('color', '#222222');
+      } else if (itemType === 'shotgun') {
+        gun.setAttribute('width', '0.1'); gun.setAttribute('height', '0.16'); gun.setAttribute('depth', '0.65');
+        gun.setAttribute('color', '#5c3a21');
+      } else if (itemType === 'rifle') {
+        gun.setAttribute('width', '0.09'); gun.setAttribute('height', '0.18'); gun.setAttribute('depth', '0.8');
+        gun.setAttribute('color', '#3b4d3b');
+      }
+      scene.appendChild(gun);
+    }
+  };
+
+  AFRAME.registerComponent('map-builder', {
+    init: function () {
+      const scene = this.el;
+      const grassTex = createTexture('grass');
+      const woodTex = createTexture('wood');
+      const gridTex = createTexture('grid');
+
+      document.querySelector('#ground').setAttribute('material', `src: ${grassTex}; repeat: 25 25; roughness: 0.9`);
+      document.querySelectorAll('.wall').forEach(w => w.setAttribute('material', `src: ${gridTex}; repeat: 15 3`));
+
+      const rampConfigs = [
+        { x: 0, y: 1.5, z: -12, rx: -25, ry: 0, w: 6, d: 10 },
+        { x: 14, y: 2.0, z: 5, rx: -20, ry: 90, w: 5, d: 12 },
+        { x: -15, y: 1.5, z: 10, rx: -25, ry: -45, w: 6, d: 10 },
+        { x: 8, y: 3.0, z: -22, rx: -30, ry: 180, w: 7, d: 12 }
+      ];
+
+      rampConfigs.forEach(r => {
+        const ramp = document.createElement('a-box');
+        ramp.setAttribute('class', 'climbable');
+        ramp.setAttribute('position', `${r.x} ${r.y} ${r.z}`);
+        ramp.setAttribute('rotation', `${r.rx} ${r.ry} 0`);
+        ramp.setAttribute('width', r.w);
+        ramp.setAttribute('height', '0.4');
+        ramp.setAttribute('depth', r.d);
+        ramp.setAttribute('material', `src: ${woodTex}; repeat: 2 4`);
+        scene.appendChild(ramp);
+      });
+
+      for (let i = 0; i 
+
+<!-- 6. VR SCENE & WRIST MENU -->
+<a-scene map-builder background="color: #87CEEB">
+  <a-light type="ambient" color="#bbb"></a-light>
+  <a-light type="directional" position="10 20 10" intensity="0.8"></a-light>
+
+  <!-- Medium Map Floor & Walls -->
+  <a-plane id="ground" class="climbable" rotation="-90 0 0" width="80" height="80"></a-plane>
+  <a-box class="wall climbable" position="0 4 -40" width="80" height="8" depth="1"></a-box>
+  <a-box class="wall climbable" position="0 4 40" width="80" height="8" depth="1"></a-box>
+  <a-box class="wall climbable" position="-40 4 0" width="1" height="8" depth="80"></a-box>
+  <a-box class="wall climbable" position="40 4 0" width="1" height="8" depth="80"></a-box>
+
+  <!-- Player Rig -->
+  
+    <a-camera id="head" position="0 1.6 0" wasd-controls="enabled: false"></a-camera>
+
+    <!-- Left Hand + Wrist Spawn Menu -->
+    
+      <a-sphere radius="0.06" color="#d2a679"></a-sphere>
+      
+        <a-plane width="0.24" height="0.28" color="#111" opacity="0.85"></a-plane>
+        <a-text value="SPAWN MENU" position="0 0.11 0.01" align="center" width="0.4" color="#fff"></a-text>
+
+        <a-box class="clickable" position="0 0.05 0.01" width="0.18" height="0.04" depth="0.01" color="#444" onclick="spawnItem('pistol')">
+          <a-text value="Pistol" align="center" width="0.35" position="0 0 0.01"></a-text>
+        </a-box>
+        <a-box class="clickable" position="0 0.00 0.01" width="0.18" height="0.04" depth="0.01" color="#5c3a21" onclick="spawnItem('shotgun')">
+          <a-text value="Shotgun" align="center" width="0.35" position="0 0 0.01"></a-text>
+        </a-box>
+        <a-box class="clickable" position="0 -0.05 0.01" width="0.18" height="0.04" depth="0.01" color="#3b4d3b" onclick="spawnItem('rifle')">
+          <a-text value="Rifle" align="center" width="0.35" position="0 0 0.01"></a-text>
+        </a-box>
+        <a-box class="clickable" position="0 -0.10 0.01" width="0.18" height="0.04" depth="0.01" color="#4287f5" onclick="spawnItem('npc')">
+          <a-text value="Spawn NPC" align="center" width="0.35" position="0 0 0.01"></a-text>
+        </a-box>
+      
+    
+
+    <!-- Right Hand + Laser Pointer for Menu -->
+    
+      <a-sphere radius="0.06" color="#d2a679"></a-sphere>
+    
+  
+
+  <!-- Stretchy Arms -->
+  <a-cylinder stretchy-arm="side: left" radius="0.045" height="1" color="#c68642"></a-cylinder>
+  <a-cylinder stretchy-arm="side: right" radius="0.045" height="1" color="#c68642"></a-cylinder>
+</a-scene>
+
+</body>
+</html>
